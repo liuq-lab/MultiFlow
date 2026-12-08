@@ -70,18 +70,23 @@ CLI round trips.
   large data files. The processed GSE274113 H5MU is distributed separately through
   the version-pinned Zenodo record
   [10.5281/zenodo.21986866](https://doi.org/10.5281/zenodo.21986866).
-- `multiflow paper prepare-perturbation-fold` reproduces the executed notebook:
-  it removes held-out non-control cells from flow training, retains held-out
-  controls, and computes each cell-type context from all remaining flow-training
-  rows. The original run used one fixed multimodal AE before this flow-level
-  split; stricter fold-specific encoder refitting must be labeled as a different
-  protocol.
-- The executed perturbation workflow applies a post-sampling latent mean shift
-  before decoding. For each modality, the training perturbation-minus-control
-  mean is added to the held-out cell type's training control mean, and the
-  generated group is translated to that target (alpha 1). The correction uses
-  flow-training cells and held-out controls only; held-out perturbed cells are
-  never used.
+- `prepare_perturbation_fold` removes the perturbed cells of the held-out cell
+  type, retains its control cells, and computes each cell-type context from all
+  remaining flow-training rows, as in the executed notebook.
+- Since 0.3.0 the autoencoder is trained per fold
+  (`train_autoencoder(..., held_out_cell_type=...)`) without the perturbed cells
+  of the held-out cell type, and the correction after sampling is the
+  training-context residual correction of the Methods: for every training cell
+  type the flow generates as many cells under the perturbation as were observed,
+  and the unweighted mean of observed minus generated latent means is added to
+  the held-out prediction. No perturbed cell of the held-out cell type enters
+  this estimate. The reference implementation of the correction is
+  `run_leave_one_out_all_celltypes_with_training_residual_correction.py`; like
+  its `EXCLUDED_CELL_TYPES`, `exclude_from_bias=["nan"]` keeps the unannotated
+  cells out of the estimate (they remain in autoencoder and flow training).
+- Up to 0.2.0 the package used one autoencoder trained on all cells and a mean
+  shift of the generated group to the held-out control mean plus the training
+  effect. That code is no longer part of the package; use 0.2.0 to repeat it.
 - The exploratory concat notebook assigns `x1_atac = rna_latent` in one cell.
   This is inconsistent with paired RNA/ATAC training and with the surrounding
   code. The corrected research module and release use `atac_latent`; the concat

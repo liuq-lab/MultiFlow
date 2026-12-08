@@ -6,15 +6,19 @@ import anndata as ad
 import mudata as mu
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 from scipy import sparse
 
+import multiflow.paper as paper
 from multiflow import cli
+from multiflow.autoencoder import encode_latents, latent_scale, load_autoencoder
 from multiflow.h5mu import prepare_h5mu_for_write
 from multiflow.paper import (
     _log_library_stats_by_class,
-    debias_perturbation_h5mu,
+    _training_residuals,
     prepare_perturbation_fold,
+    train_autoencoder_h5mu,
 )
 from multiflow.paper_encoders import RNAExpressionVAE
 
@@ -35,21 +39,27 @@ def test_cli_routes_perturbation_debias_to_paper_workflow(
             "debias-perturbation",
             "--input",
             "generated.h5mu",
+            "--run",
+            "runs/fold",
             "--training-fold",
             "fold.h5mu",
             "--output",
             "corrected.h5mu",
-            "--held-out-cell-type",
-            "A",
             "--perturbation",
             "p1",
             "--min-cells",
             "2",
+            "--max-cells",
+            "50",
+            "--exclude-from-bias",
+            "nan",
         ]
     )
-    assert captured["held_out_cell_type"] == "A"
+    assert captured["run"] == "runs/fold"
     assert captured["perturbation"] == "p1"
     assert captured["min_cells"] == 2
+    assert captured["max_cells"] == 50
+    assert captured["exclude_from_bias"] == ["nan"]
     assert "saved debiased perturbation latents" in capsys.readouterr().out
 
 
@@ -123,96 +133,212 @@ def test_rna_vae_matches_paper_dimensions_and_unit_latent() -> None:
     assert torch.all(decoded >= 0)
 
 
-def test_prepare_perturbation_fold_matches_notebook_split(tmp_path) -> None:
-    names = pd.Index(np.asarray(["a", "b", "c", "d", "e", "f"], dtype=object))
-    obs = pd.DataFrame(
-        {
-            "cell_type": ["A", "A", "A", "B", "B", "B"],
-            "perturbation": ["control", "p1", "p2", "control", "p1", "p2"],
-        },
-        index=names,
+def _raw_fold_data(tmp_path):
+    """Two cell types with controls and two perturbations; raw counts and binary ATAC."""
+    rng = np.random.default_rng(0)
+    cell_type = ["A"] * 12 + ["B"] * 12
+    perturbation = (["control"] * 4 + ["p1"] * 4 + ["p2"] * 4) * 2
+    names = pd.Index(np.asarray([f"cell{i:02d}" for i in range(24)], dtype=object))
+    obs = pd.DataFrame({"cell_type": cell_type, "perturbation": perturbation}, index=names)
+    rna = ad.AnnData(
+        rng.poisson(3.0, size=(24, 6)).astype(np.float32) + 1, obs=obs.copy()
     )
-    rna = ad.AnnData(np.ones((6, 3), dtype=np.float32), obs=obs.copy())
-    atac = ad.AnnData(np.ones((6, 2), dtype=np.float32), obs=obs.copy())
-    rna.obsm["X_multiflow"] = np.arange(12, dtype=np.float32).reshape(6, 2)
-    atac.obsm["X_multiflow"] = np.arange(6, dtype=np.float32).reshape(6, 1)
-    source = tmp_path / "encoded.h5mu"
-    prepare_h5mu_for_write(mu.MuData({"rna": rna, "atac": atac})).write_h5mu(source)
-    output = tmp_path / "fold.h5mu"
+    atac = ad.AnnData(rng.integers(0, 2, size=(24, 5)).astype(np.float32), obs=obs.copy())
+    rna.var_names = [f"g{i}" for i in range(6)]
+    atac.var_names = [f"p{i}" for i in range(5)]
+    path = tmp_path / "raw.h5mu"
+    prepare_h5mu_for_write(mu.MuData({"rna": rna, "atac": atac})).write_h5mu(path)
+    return path
 
-    prepare_perturbation_fold(
-        input_path=source,
-        output_path=output,
+
+def test_prepare_perturbation_fold_leaves_out_held_out_perturbed_cells(tmp_path) -> None:
+    raw = _raw_fold_data(tmp_path)
+    autoencoder = train_autoencoder_h5mu(
+        input_path=raw,
+        output_dir=tmp_path / "ae",
+        epochs=1,
+        batch_size=8,
+        rna_dims=(8, 4),
+        atac_dims=(8, 4),
         held_out_cell_type="A",
-        condition_key="cell_type",
-        perturbation_key="perturbation",
-        control_perturbation="control",
+        device="cpu",
+        verbose=False,
+    )
+    training = json.loads((tmp_path / "ae" / "autoencoder_training.json").read_text())
+    # the perturbed cells of A are not seen by the autoencoder
+    assert training["n_cells"] == 16 and training["n_held_out_perturbed_left_out"] == 8
+
+    output = prepare_perturbation_fold(
+        input_path=raw,
+        output_path=tmp_path / "fold.h5mu",
+        held_out_cell_type="A",
+        autoencoder_checkpoint=autoencoder,
     )
     fold = mu.read_h5mu(output)
-    assert list(fold["rna"].obs_names.astype(str)) == ["a", "d", "e", "f"]
+    # the perturbed cells of A are left out; its control cells stay
+    kept = np.r_[0:4, 12:24]
+    assert list(fold["rna"].obs_names) == [f"cell{i:02d}" for i in kept]
     assert list(map(str, fold.uns["multiflow_context_classes"])) == ["A", "B"]
-    expected_a = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-    expected_b = np.array([8.0, 9.0, 4.0], dtype=np.float32)
-    assert np.allclose(fold.uns["multiflow_context_matrix"], [expected_a, expected_b])
+
+    # context = mean latent state of the training cells of each cell type
+    source = mu.read_h5mu(raw)
+    model = load_autoencoder(autoencoder)
+    z_rna, z_atac = encode_latents(model, source["rna"].X[kept], source["atac"].X[kept])
+    rna_scale, atac_scale = latent_scale(z_rna), latent_scale(z_atac)
+    joint = np.concatenate((z_rna / rna_scale, z_atac / atac_scale), axis=1)
+    expected = np.stack([joint[:4].mean(0), joint[4:].mean(0)])
+    assert np.allclose(fold.uns["multiflow_context_matrix"], expected, atol=1e-5)
+    assert np.allclose(fold["rna"].obsm["X_multiflow"], z_rna / rna_scale, atol=1e-5)
+
     metadata = json.loads(fold.uns["multiflow_fold"])
-    assert metadata["n_held_out_perturbed"] == 2
-    assert metadata["n_train"] == 4
+    assert metadata["n_train"] == 16 and metadata["n_held_out_perturbed"] == 8
+
+    # an autoencoder that has seen the held-out perturbed cells is refused
+    shared = train_autoencoder_h5mu(
+        input_path=raw,
+        output_dir=tmp_path / "shared_ae",
+        epochs=1,
+        batch_size=8,
+        rna_dims=(8, 4),
+        atac_dims=(8, 4),
+        device="cpu",
+        verbose=False,
+    )
+    with pytest.raises(ValueError, match="trained for held-out cell type None"):
+        prepare_perturbation_fold(
+            input_path=raw,
+            output_path=tmp_path / "bad.h5mu",
+            held_out_cell_type="A",
+            autoencoder_checkpoint=shared,
+        )
 
 
-def test_perturbation_debias_matches_training_only_mean_shift(tmp_path) -> None:
-    names = pd.Index(np.asarray(["a", "b", "c", "d", "e", "f"], dtype=object))
+def test_training_residuals_average_observed_minus_generated(monkeypatch) -> None:
+    names = pd.Index(np.asarray([f"c{i}" for i in range(9)], dtype=object))
     obs = pd.DataFrame(
         {
-            "cell_type": ["A", "A", "B", "B", "B", "B"],
-            "perturbation": ["control", "control", "control", "p1", "control", "p1"],
+            "cell_type": ["B"] * 4 + ["C"] * 4 + ["D"],
+            "perturbation": ["p1", "p1", "control", "p2", "p1", "p1", "p1", "control", "p1"],
         },
         index=names,
     )
-    rna = ad.AnnData(np.ones((6, 1), dtype=np.float32), obs=obs.copy())
-    atac = ad.AnnData(np.ones((6, 1), dtype=np.float32), obs=obs.copy())
-    rna.obsm["X_multiflow"] = np.array([[1], [2], [3], [7], [5], [9]], dtype=np.float32)
-    atac.obsm["X_multiflow"] = np.array([[2], [3], [4], [10], [6], [12]], dtype=np.float32)
-    fold_path = tmp_path / "fold.h5mu"
-    prepare_h5mu_for_write(mu.MuData({"rna": rna, "atac": atac})).write_h5mu(
-        fold_path
-    )
+    rna = ad.AnnData(np.zeros((9, 1), dtype=np.float32), obs=obs.copy())
+    atac = ad.AnnData(np.zeros((9, 1), dtype=np.float32), obs=obs.copy())
+    rna.obsm["X_multiflow"] = np.asarray([[1], [3], [0], [0], [4], [5], [6], [0], [99]], "f4")
+    atac.obsm["X_multiflow"] = np.asarray([[2], [2], [0], [0], [1], [1], [1], [0], [99]], "f4")
+    fold = mu.MuData({"rna": rna, "atac": atac})
+    calls = []
 
-    generated_obs = pd.DataFrame(
-        index=pd.Index(np.asarray(["g1", "g2"], dtype=object))
-    )
-    generated = mu.MuData(
-        {
-            "rna": ad.AnnData(
-                np.array([[20], [30]], dtype=np.float32), obs=generated_obs.copy()
-            ),
-            "atac": ad.AnnData(
-                np.array([[40], [60]], dtype=np.float32), obs=generated_obs.copy()
-            ),
-        }
-    )
-    generated_path = tmp_path / "generated.h5mu"
-    prepare_h5mu_for_write(generated).write_h5mu(generated_path)
-    output = tmp_path / "debiased.h5mu"
+    def fake_sample(flow, n, *, label, perturbation, **kwargs):
+        calls.append((label, perturbation, n))
+        value = {1: 1.0, 2: 3.0}[label]  # B -> 1, C -> 3
+        return torch.full((n, 1), value), torch.full((n, 1), -value)
 
-    debias_perturbation_h5mu(
-        generated_path=generated_path,
-        training_fold_path=fold_path,
-        output_path=output,
-        held_out_cell_type="A",
+    monkeypatch.setattr(paper, "sample_paired_latents", fake_sample)
+    bias, records = _training_residuals(
+        None,
+        None,
+        fold,
         perturbation="p1",
+        held_out_cell_type="A",
+        label_classes=["A", "B", "C", "D"],
+        perturbation_classes=["control", "p1", "p2"],
         condition_key="cell_type",
         perturbation_key="perturbation",
-        control_perturbation="control",
-        alpha=1.0,
-        min_cells=1,
+        min_cells=2,
+        max_cells=None,
+        steps=2,
+        batch_size=8,
+        seed=0,
+        device="cpu",
     )
-    result = mu.read_h5mu(output)
-    # RNA delta=8-(1+2+3+5)/4=5.25; held-out A control mean=1.5.
-    assert np.allclose(np.asarray(result["rna"].X).mean(axis=0), [6.75])
-    # ATAC delta=11-(2+3+4+6)/4=7.25; held-out A control mean=2.5.
-    assert np.allclose(np.asarray(result["atac"].X).mean(axis=0), [9.75])
-    metadata = json.loads(result.uns["multiflow_debias"])
-    assert metadata["method"] == "training_only_perturbation_mean_shift"
+    # B: mean(1, 3) - 1 = 1; C: mean(4, 5, 6) - 3 = 2; D has one cell and is skipped.
+    assert np.allclose(bias["rna"], [1.5])
+    # B: 2 - (-1) = 3; C: 1 - (-3) = 4.
+    assert np.allclose(bias["atac"], [3.5])
+    assert [record["cell_type"] for record in records] == ["B", "C"]
+    assert calls == [(1, 1, 2), (2, 1, 3)]  # as many cells as observed
+
+    calls.clear()
+    _training_residuals(
+        None,
+        None,
+        fold,
+        perturbation="p1",
+        held_out_cell_type="A",
+        label_classes=["A", "B", "C", "D"],
+        perturbation_classes=["control", "p1", "p2"],
+        condition_key="cell_type",
+        perturbation_key="perturbation",
+        min_cells=2,
+        max_cells=2,
+        steps=2,
+        batch_size=8,
+        seed=0,
+        device="cpu",
+    )
+    assert [n for _, _, n in calls] == [2, 2]
+
+    # the held-out cell type never enters the bias
+    bias, records = _training_residuals(
+        None,
+        None,
+        fold,
+        perturbation="p1",
+        held_out_cell_type="B",
+        label_classes=["A", "B", "C", "D"],
+        perturbation_classes=["control", "p1", "p2"],
+        condition_key="cell_type",
+        perturbation_key="perturbation",
+        min_cells=2,
+        max_cells=None,
+        steps=2,
+        batch_size=8,
+        seed=0,
+        device="cpu",
+    )
+    assert [record["cell_type"] for record in records] == ["C"]
+    assert np.allclose(bias["rna"], [2.0]) and np.allclose(bias["atac"], [4.0])
+
+    # an excluded cell type (e.g. unannotated cells) does not enter the bias either
+    bias, records = _training_residuals(
+        None,
+        None,
+        fold,
+        perturbation="p1",
+        held_out_cell_type="A",
+        label_classes=["A", "B", "C", "D"],
+        perturbation_classes=["control", "p1", "p2"],
+        condition_key="cell_type",
+        perturbation_key="perturbation",
+        min_cells=2,
+        max_cells=None,
+        exclude=["C"],
+        steps=2,
+        batch_size=8,
+        seed=0,
+        device="cpu",
+    )
+    assert [record["cell_type"] for record in records] == ["B"]
+    assert np.allclose(bias["rna"], [1.0]) and np.allclose(bias["atac"], [3.0])
+    with pytest.raises(ValueError, match="cannot be estimated"):
+        _training_residuals(
+            None,
+            None,
+            fold,
+            perturbation="p2",
+            held_out_cell_type="A",
+            label_classes=["A", "B", "C", "D"],
+            perturbation_classes=["control", "p1", "p2"],
+            condition_key="cell_type",
+            perturbation_key="perturbation",
+            min_cells=2,
+            max_cells=None,
+            steps=2,
+            batch_size=8,
+            seed=0,
+            device="cpu",
+        )
 
 
 def test_subset_cells_keeps_global_uns():

@@ -1,9 +1,10 @@
 """File-level workflow between raw paired H5MU profiles and MultiFlow latents.
 
 MultiFlow itself is trained on latent states. This module provides the steps
-around it, exactly as used in the paper: train the paired RNA/ATAC autoencoder
-(and, for cell-state generation, the RNA VAE), encode raw profiles, build a
-leave-one-cell-type-out fold, apply the training-only mean shift, and decode
+around it, as described in the Methods of the paper: train the paired RNA/ATAC
+autoencoder (and, for cell-state generation, the RNA VAE), encode raw profiles,
+build a leave-one-cell-type-out fold, correct predictions with the
+perturbation-specific bias estimated on the training cell types, and decode
 generated latents back to RNA and ATAC profiles.
 """
 
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,7 @@ from .autoencoder import (
     DEFAULT_ATAC_DIMS,
     DEFAULT_RNA_DIMS,
     AutoencoderConfig,
+    autoencoder_metadata,
     encode_latents,
     fit_autoencoder,
     latent_scale,
@@ -31,7 +34,7 @@ from .autoencoder import (
 )
 from .checkpoint import load_checkpoint
 from .h5mu import prepare_h5mu_for_write, sha256_file, validate_h5mu
-from .metrics import log1p_cp10k
+from .metrics import log1p_cp10k, stable_seed
 from .paper_encoders import (
     RNAExpressionVAE,
     load_rna_vae_checkpoint,
@@ -156,9 +159,17 @@ def train_autoencoder_h5mu(
     device: str | None = None,
     rna_dims: tuple[int, ...] = DEFAULT_RNA_DIMS,
     atac_dims: tuple[int, ...] = DEFAULT_ATAC_DIMS,
+    held_out_cell_type: str | None = None,
+    perturbation_key: str = "perturbation",
+    control_perturbation: str = "control",
     verbose: bool = True,
 ) -> Path:
-    """Train the paired RNA/ATAC autoencoder and save ``autoencoder.pt``."""
+    """Train the paired RNA/ATAC autoencoder and save ``autoencoder.pt``.
+
+    With ``held_out_cell_type`` the perturbed cells of that cell type are left out
+    of training, as needed for a leave-one-cell-type-out fold; its control cells
+    and all cells of the other cell types are used.
+    """
     _, mu = _paper_dependencies()
     source = Path(input_path).expanduser().resolve()
     output = Path(output_dir).expanduser().resolve()
@@ -169,6 +180,24 @@ def train_autoencoder_h5mu(
     if not report["paired_raw_contract_ok"]:
         raise ValueError("the autoencoder needs raw-count RNA and binary ATAC")
     mdata = mu.read_h5mu(source)
+    rna_matrix, atac_matrix = mdata["rna"].X, mdata["atac"].X
+    hold_out: dict[str, Any] = {}
+    if held_out_cell_type is not None:
+        held_out = _held_out_perturbed(
+            mdata["rna"].obs,
+            held_out_cell_type=held_out_cell_type,
+            condition_key=condition_key,
+            perturbation_key=perturbation_key,
+            control_perturbation=control_perturbation,
+        )
+        kept = np.flatnonzero(~held_out)
+        rna_matrix, atac_matrix = rna_matrix[kept], atac_matrix[kept]
+        hold_out = {
+            "held_out_cell_type": held_out_cell_type,
+            "perturbation_key": perturbation_key,
+            "control_perturbation": control_perturbation,
+            "n_held_out_perturbed_left_out": int(held_out.sum()),
+        }
     config = AutoencoderConfig(
         epochs=int(epochs),
         batch_size=int(batch_size),
@@ -177,14 +206,16 @@ def train_autoencoder_h5mu(
         atac_dims=tuple(int(value) for value in atac_dims),
         **({} if device is None else {"device": device}),
     )
-    result = fit_autoencoder(mdata["rna"].X, mdata["atac"].X, config=config, verbose=verbose)
+    result = fit_autoencoder(rna_matrix, atac_matrix, config=config, verbose=verbose)
     summary = {
         "schema_version": 1,
         "train_h5mu": str(source),
         "train_h5mu_sha256": sha256_file(source),
-        "n_cells": int(mdata.n_obs),
+        "n_cells": int(rna_matrix.shape[0]),
         "n_genes": int(mdata["rna"].n_vars),
         "n_peaks": int(mdata["atac"].n_vars),
+        "held_out_cell_type": None,
+        **hold_out,
         **training_summary(result),
     }
     save_autoencoder(
@@ -384,185 +415,331 @@ def _subset_cells(mdata: Any, names: Any) -> Any:
     return subset
 
 
+def _held_out_perturbed(
+    obs: Any,
+    *,
+    held_out_cell_type: str,
+    condition_key: str,
+    perturbation_key: str,
+    control_perturbation: str,
+) -> np.ndarray:
+    """Mask of the perturbed cells of the held-out cell type."""
+    for key in (condition_key, perturbation_key):
+        if key not in obs:
+            raise KeyError(f"rna.obs[{key!r}] is missing")
+    cell_type = obs[condition_key].astype(str).to_numpy()
+    perturbation = obs[perturbation_key].astype(str).to_numpy()
+    if held_out_cell_type not in set(cell_type.tolist()):
+        raise ValueError(f"unknown held-out cell type: {held_out_cell_type!r}")
+    mask = (cell_type == held_out_cell_type) & (perturbation != control_perturbation)
+    if not mask.any():
+        raise ValueError(f"{held_out_cell_type!r} has no perturbed cells to hold out")
+    return mask
+
+
 def prepare_perturbation_fold(
     *,
     input_path: str | Path,
     output_path: str | Path,
     held_out_cell_type: str,
-    condition_key: str,
-    perturbation_key: str,
-    control_perturbation: str,
+    autoencoder_checkpoint: str | Path,
+    condition_key: str = "cell_type",
+    perturbation_key: str = "perturbation",
+    control_perturbation: str = "control",
+    device: str = "cpu",
+    batch_size: int = 2048,
 ) -> Path:
-    """Create the exact flow-level LOCO split used by the perturbation notebook."""
+    """Build one leave-one-cell-type-out fold from raw profiles.
+
+    The perturbed cells of the held-out cell type are left out; its control
+    cells stay in flow training. The context of a cell type is the mean paired
+    latent state of its training cells. The autoencoder must have been trained
+    for this fold (``held_out_cell_type`` of :func:`train_autoencoder_h5mu`), so
+    that it has not seen the held-out perturbed cells either.
+    """
     _, mu = _paper_dependencies()
     source = Path(input_path).expanduser().resolve()
     output = Path(output_path).expanduser().resolve()
+    ae_checkpoint = Path(autoencoder_checkpoint).expanduser().resolve()
+    for path in (source, ae_checkpoint):
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    trained_without = autoencoder_metadata(ae_checkpoint).get("held_out_cell_type")
+    if trained_without != held_out_cell_type:
+        raise ValueError(
+            f"the autoencoder was trained for held-out cell type {trained_without!r}, "
+            f"not {held_out_cell_type!r}; train one per fold with "
+            "train_autoencoder(..., held_out_cell_type=...)"
+        )
+
     mdata = mu.read_h5mu(source)
-    obs = mdata["rna"].obs
-    for key in (condition_key, perturbation_key):
-        if key not in obs:
-            raise KeyError(f"rna.obs[{key!r}] is missing")
-    for modality in ("rna", "atac"):
-        if "X_multiflow" not in mdata[modality].obsm:
-            raise KeyError(f"{modality}.obsm['X_multiflow'] is missing")
-
-    cell_type = obs[condition_key].astype(str).to_numpy()
-    perturbation = obs[perturbation_key].astype(str).to_numpy()
-    if held_out_cell_type not in set(cell_type):
-        raise ValueError(f"unknown held-out cell type: {held_out_cell_type!r}")
-    holdout = (cell_type == held_out_cell_type) & (
-        perturbation != control_perturbation
+    if set(("rna", "atac")).difference(mdata.mod):
+        raise ValueError("input H5MU must contain rna and atac modalities")
+    if not np.array_equal(
+        np.asarray(mdata["rna"].obs_names.astype(str)),
+        np.asarray(mdata["atac"].obs_names.astype(str)),
+    ):
+        raise ValueError("RNA and ATAC cell order must match")
+    held_out = _held_out_perturbed(
+        mdata["rna"].obs,
+        held_out_cell_type=held_out_cell_type,
+        condition_key=condition_key,
+        perturbation_key=perturbation_key,
+        control_perturbation=control_perturbation,
     )
-    if not holdout.any():
-        raise ValueError("the requested fold contains no held-out perturbed cells")
-    train_names = np.asarray(mdata["rna"].obs_names.astype(str))[~holdout]
-    train = _subset_cells(mdata, train_names)
+    training = np.flatnonzero(~held_out)
+    if held_out_cell_type not in set(
+        mdata["rna"].obs[condition_key].astype(str).to_numpy()[training].tolist()
+    ):
+        raise ValueError(f"{held_out_cell_type!r} has no control cells to define its context")
 
-    rna = _dense_float32(train["rna"].obsm["X_multiflow"])
-    atac = _dense_float32(train["atac"].obsm["X_multiflow"])
-    labels = train["rna"].obs[condition_key].astype(str).to_numpy()
+    model = load_autoencoder(ae_checkpoint, device=device)
+    if (mdata["rna"].n_vars, mdata["atac"].n_vars) != (model.n_genes, model.n_peaks):
+        raise ValueError(
+            f"the autoencoder expects {model.n_genes} genes and {model.n_peaks} peaks; "
+            f"the input has {mdata['rna'].n_vars} and {mdata['atac'].n_vars}"
+        )
+    z_rna, z_atac = encode_latents(
+        model,
+        mdata["rna"].X[training],
+        mdata["atac"].X[training],
+        batch_size=min(batch_size, 1000),
+        device=device,
+    )
+    rna_std10, atac_std10 = latent_scale(z_rna), latent_scale(z_atac)
+    z_rna = (z_rna / rna_std10).astype(np.float32)
+    z_atac = (z_atac / atac_std10).astype(np.float32)
+
+    names = np.asarray(mdata["rna"].obs_names.astype(str))
+    fold = _subset_cells(mdata, names[training])
+    fold["rna"].obsm["X_multiflow"] = z_rna
+    fold["atac"].obsm["X_multiflow"] = z_atac
+    labels = fold["rna"].obs[condition_key].astype(str).to_numpy()
     classes = sorted(set(labels.tolist()))
-    context = np.stack(
-        [np.concatenate((rna[labels == name], atac[labels == name]), axis=1).mean(0)
-         for name in classes],
-        axis=0,
-    ).astype(np.float32)
-    train.uns["multiflow_context_matrix"] = context
-    train.uns["multiflow_context_classes"] = np.asarray(classes, dtype=object)
-    train.uns["multiflow_fold"] = json.dumps(
+    joint = np.concatenate((z_rna, z_atac), axis=1)
+    context = np.stack([joint[labels == name].mean(0) for name in classes], axis=0)
+    fold.uns["multiflow_encoder"] = json.dumps(
         {
             "schema_version": 1,
-            "protocol": "leave-one-cell-type-out_noncontrol",
+            "task": "perturbation",
+            "rna_encoder": "paired autoencoder, RNA branch; raw counts",
+            "atac_encoder": "paired autoencoder, ATAC branch; binary input",
+            "rna_latent_dim": int(z_rna.shape[1]),
+            "atac_latent_dim": int(z_atac.shape[1]),
+            "rna_std10": rna_std10,
+            "atac_std10": atac_std10,
+            "autoencoder_sha256": sha256_file(ae_checkpoint),
+            "condition_key": condition_key,
+            "source_h5mu": str(source),
+        },
+        sort_keys=True,
+    )
+    fold.uns["multiflow_context_matrix"] = context.astype(np.float32)
+    fold.uns["multiflow_context_classes"] = np.asarray(classes, dtype=object)
+    fold.uns["multiflow_fold"] = json.dumps(
+        {
+            "schema_version": 2,
+            "protocol": "leave-one-cell-type-out",
             "held_out_cell_type": held_out_cell_type,
             "control_perturbation": control_perturbation,
             "n_input": int(mdata.n_obs),
-            "n_train": int(train.n_obs),
-            "n_held_out_perturbed": int(holdout.sum()),
-            "context_source": "unstandardized paired encoder latents from flow training rows",
+            "n_train": int(training.size),
+            "n_held_out_perturbed": int(held_out.sum()),
+            "context_source": "mean paired latent state of the training cells of each cell type",
         },
         sort_keys=True,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
-    prepare_h5mu_for_write(train).write_h5mu(output)
+    prepare_h5mu_for_write(fold).write_h5mu(output)
     return output
 
 
-class _FoldLatents:
-    """Latent states and labels of one training fold, read once."""
+def _fold_metadata(fold: Any) -> dict[str, Any]:
+    raw = fold.uns.get("multiflow_fold")
+    if raw is None:
+        raise ValueError("the training fold has no multiflow_fold metadata")
+    metadata = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    if metadata.get("protocol") != "leave-one-cell-type-out":
+        raise ValueError(
+            "the training fold was written by an older MultiFlow; "
+            "rebuild it with prepare_perturbation_fold"
+        )
+    return metadata
 
-    def __init__(
-        self,
-        fold: Any,
-        *,
-        condition_key: str,
-        perturbation_key: str,
-        control_perturbation: str,
-    ) -> None:
-        obs = fold["rna"].obs
-        for key in (condition_key, perturbation_key):
-            if key not in obs:
-                raise KeyError(f"rna.obs[{key!r}] is missing in the training fold")
-        self.cell_types = obs[condition_key].astype(str).to_numpy()
-        self.perturbations = obs[perturbation_key].astype(str).to_numpy()
-        self.control = control_perturbation
-        self.control_mask = self.perturbations == control_perturbation
-        self.latent = {
-            modality: _dense_float32(fold[modality].obsm["X_multiflow"])
-            for modality in ("rna", "atac")
-        }
-        self.control_mean = {
-            modality: (
-                values[self.control_mask].mean(axis=0) if self.control_mask.any() else None
+
+def _training_residuals(
+    flow: Any,
+    standardizer: Any,
+    fold: Any,
+    *,
+    perturbation: str,
+    held_out_cell_type: str,
+    label_classes: list[str],
+    perturbation_classes: list[str],
+    condition_key: str,
+    perturbation_key: str,
+    min_cells: int,
+    max_cells: int | None,
+    exclude: Sequence[str] = (),
+    steps: int,
+    batch_size: int,
+    seed: int,
+    device: str,
+) -> tuple[dict[str, np.ndarray], list[dict[str, Any]]]:
+    """Perturbation-specific bias of the Methods, from the training cell types only.
+
+    For every training cell type c with at least ``min_cells`` cells under the
+    perturbation p, the flow generates as many cells as were observed (at most
+    ``max_cells``) and the residual mean(observed) - mean(generated) is taken in
+    the latent space of each modality. The bias is the unweighted mean of these
+    residuals over the training cell types. Cell types in ``exclude`` (for
+    example unannotated cells) are not used.
+    """
+    cell_type = fold["rna"].obs[condition_key].astype(str).to_numpy()
+    perturbed = fold["rna"].obs[perturbation_key].astype(str).to_numpy() == perturbation
+    perturbed &= cell_type != held_out_cell_type  # only controls of it are in a fold
+    observed = {
+        modality: _dense_float32(fold[modality].obsm["X_multiflow"])
+        for modality in ("rna", "atac")
+    }
+    residuals: dict[str, list[np.ndarray]] = {"rna": [], "atac": []}
+    records: list[dict[str, Any]] = []
+    for name in sorted(set(cell_type.tolist()) - {str(value) for value in exclude}):
+        group = perturbed & (cell_type == name)
+        n_observed = int(group.sum())
+        if n_observed < min_cells:
+            continue
+        n_generated = n_observed if max_cells is None else min(n_observed, int(max_cells))
+        sampling_seed = stable_seed(seed, "training residual", name, perturbation)
+        rna, atac = sample_paired_latents(
+            flow,
+            n_generated,
+            label=label_classes.index(name),
+            perturbation=perturbation_classes.index(perturbation),
+            steps=steps,
+            batch_size=batch_size,
+            device=device,
+            seed=sampling_seed,
+            standardizer=standardizer,
+        )
+        generated = {"rna": rna.numpy(), "atac": atac.numpy()}
+        for modality in ("rna", "atac"):
+            residuals[modality].append(
+                observed[modality][group].mean(0) - generated[modality].mean(0)
             )
-            for modality, values in self.latent.items()
-        }
-
-    def masks(
-        self, held_out_cell_type: str, perturbation: str, min_cells: int
-    ) -> tuple[np.ndarray, np.ndarray]:
-        target_mask = self.perturbations == perturbation
-        heldout_control_mask = self.control_mask & (self.cell_types == held_out_cell_type)
-        for name, mask in (
-            ("training controls", self.control_mask),
-            (f"training perturbation {perturbation!r}", target_mask),
-            (f"held-out controls for {held_out_cell_type!r}", heldout_control_mask),
-        ):
-            if int(mask.sum()) < min_cells:
-                raise ValueError(
-                    f"{name} has {int(mask.sum())} cells; need at least {min_cells}"
-                )
-        return target_mask, heldout_control_mask
-
-    def shift(
-        self,
-        generated: np.ndarray,
-        *,
-        modality: str,
-        target_mask: np.ndarray,
-        heldout_control_mask: np.ndarray,
-        alpha: float,
-    ) -> np.ndarray:
-        """Move the generated group mean to control mean + alpha x training effect."""
-        latent = self.latent[modality]
-        training_delta = latent[target_mask].mean(axis=0) - self.control_mean[modality]
-        target_mean = latent[heldout_control_mask].mean(axis=0) + float(alpha) * training_delta
-        corrected = generated + (target_mean - generated.mean(axis=0))
-        return corrected.astype(np.float32, copy=False)
+        records.append(
+            {
+                "cell_type": name,
+                "n_observed": n_observed,
+                "n_generated": n_generated,
+                "seed": sampling_seed,
+            }
+        )
+    if not records:
+        raise ValueError(
+            f"no training cell type has {min_cells} or more cells under {perturbation!r}; "
+            "the bias cannot be estimated"
+        )
+    bias = {
+        modality: np.mean(np.stack(values), axis=0).astype(np.float32)
+        for modality, values in residuals.items()
+    }
+    return bias, records
 
 
 def debias_perturbation_h5mu(
     *,
     generated_path: str | Path,
+    run: str | Path,
     training_fold_path: str | Path,
     output_path: str | Path,
-    held_out_cell_type: str,
     perturbation: str,
-    condition_key: str,
-    perturbation_key: str,
-    control_perturbation: str,
-    alpha: float = 1.0,
+    condition_key: str = "cell_type",
+    perturbation_key: str = "perturbation",
+    control_perturbation: str = "control",
     min_cells: int = 5,
+    max_cells: int | None = None,
+    exclude_from_bias: Sequence[str] = (),
+    steps: int | None = None,
+    batch_size: int = 256,
+    seed: int = 0,
+    device: str = "cpu",
 ) -> Path:
-    """Apply the executed training-only perturbation mean-shift correction."""
+    """Add the perturbation bias, estimated on the training cell types, to generated cells."""
     _, mu = _paper_dependencies()
     generated_file = Path(generated_path).expanduser().resolve()
     fold_file = Path(training_fold_path).expanduser().resolve()
     output = Path(output_path).expanduser().resolve()
-    generated = mu.read_h5mu(generated_file)
-    fold = _FoldLatents(
-        mu.read_h5mu(fold_file),
+    if perturbation == control_perturbation:
+        raise ValueError("control predictions are not corrected")
+    flow, standardizer, label_classes, perturbation_classes, ode_steps = _load_perturbation_run(
+        run, steps=steps, device=device
+    )
+    if perturbation not in perturbation_classes:
+        raise ValueError(
+            f"unknown perturbation {perturbation!r}; choose from {perturbation_classes}"
+        )
+    fold = mu.read_h5mu(fold_file)
+    fold_metadata = _fold_metadata(fold)
+    bias, records = _training_residuals(
+        flow,
+        standardizer,
+        fold,
+        perturbation=perturbation,
+        held_out_cell_type=fold_metadata["held_out_cell_type"],
+        label_classes=label_classes,
+        perturbation_classes=perturbation_classes,
         condition_key=condition_key,
         perturbation_key=perturbation_key,
-        control_perturbation=control_perturbation,
+        min_cells=min_cells,
+        max_cells=max_cells,
+        exclude=exclude_from_bias,
+        steps=ode_steps,
+        batch_size=batch_size,
+        seed=seed,
+        device=device,
     )
-    target_mask, heldout_control_mask = fold.masks(held_out_cell_type, perturbation, min_cells)
+    generated = mu.read_h5mu(generated_file)
     for modality in ("rna", "atac"):
-        generated[modality].X = fold.shift(
-            _dense_float32(generated[modality].X),
-            modality=modality,
-            target_mask=target_mask,
-            heldout_control_mask=heldout_control_mask,
-            alpha=alpha,
-        )
-
+        generated[modality].X = _dense_float32(generated[modality].X) + bias[modality]
     generated.uns["multiflow_debias"] = json.dumps(
         {
-            "schema_version": 1,
-            "method": "training_only_perturbation_mean_shift",
-            "held_out_cell_type": held_out_cell_type,
+            "schema_version": 2,
+            "method": "training_context_residual_correction",
             "perturbation": perturbation,
-            "control_perturbation": control_perturbation,
-            "alpha": float(alpha),
+            "held_out_cell_type": fold_metadata["held_out_cell_type"],
+            "excluded_from_bias": sorted(str(value) for value in exclude_from_bias),
+            "training_contexts": records,
             "training_fold": str(fold_file),
-            "n_training_controls": int(fold.control_mask.sum()),
-            "n_training_perturbation": int(target_mask.sum()),
-            "n_heldout_controls": int(heldout_control_mask.sum()),
         },
         sort_keys=True,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     prepare_h5mu_for_write(generated).write_h5mu(output)
     return output
+
+
+def _load_perturbation_run(
+    run: str | Path, *, steps: int | None, device: str
+) -> tuple[Any, Any, list[str], list[str], int]:
+    source = Path(run).expanduser().resolve()
+    checkpoint = source / "model.pt" if source.is_dir() else source
+    flow, standardizer, payload = load_checkpoint(checkpoint, map_location=device)
+    if flow.get_config().get("model_type") != "perturbation":
+        raise ValueError("this step needs a run trained with model='perturbation'")
+    metadata: dict[str, Any] = payload.get("metadata", {})
+    ode_steps = (
+        int(metadata.get("sampling", {}).get("default_steps", 50))
+        if steps is None
+        else int(steps)
+    )
+    return (
+        flow,
+        standardizer,
+        list(metadata.get("label_classes", [])),
+        list(metadata.get("perturbation_classes", [])),
+        ode_steps,
+    )
 
 
 def _encoder_metadata(mdata: Any) -> dict[str, Any]:
@@ -796,8 +973,9 @@ def predict_perturbations_h5mu(
     perturbation_key: str = "perturbation",
     control_perturbation: str = "control",
     debias: bool = True,
-    alpha: float = 1.0,
     min_cells: int = 5,
+    residual_max_cells: int | None = None,
+    exclude_from_bias: Sequence[str] = (),
     steps: int | None = None,
     batch_size: int = 256,
     seed: int = 0,
@@ -805,26 +983,24 @@ def predict_perturbations_h5mu(
 ) -> Path:
     """Predict RNA and ATAC profiles of a held-out cell type under several perturbations.
 
-    One call replaces ``generate`` + ``debias_perturbation`` + ``decode`` per
-    perturbation: the trained flow and the training fold are read once, and all
+    For every perturbation the flow samples cells of the held-out cell type
+    (perturbation ``i`` with ``seed + i``), the perturbation-specific bias
+    estimated on the training cell types is added (``debias=True``), and RNA
+    and ATAC are decoded. The trained flow and the fold are read once, and all
     predicted cells are written to one H5MU with ``cell_type`` and
-    ``perturbation`` columns. Perturbation ``i`` is sampled with ``seed + i``.
+    ``perturbation`` columns.
     """
     _, mu = _paper_dependencies()
     import pandas as pd
 
-    source = Path(run).expanduser().resolve()
-    flow_checkpoint = source / "model.pt" if source.is_dir() else source
     fold_file = Path(training_fold_path).expanduser().resolve()
     output = Path(output_path).expanduser().resolve()
     ae_checkpoint = Path(autoencoder_checkpoint).expanduser().resolve()
-
-    flow, standardizer, payload = load_checkpoint(flow_checkpoint, map_location=device)
-    flow_metadata: dict[str, Any] = payload.get("metadata", {})
-    label_classes = list(flow_metadata.get("label_classes", []))
-    perturbation_classes = list(flow_metadata.get("perturbation_classes", []))
-    if flow.get_config().get("model_type") != "perturbation":
-        raise ValueError("predict_perturbations needs a run trained with model='perturbation'")
+    flow, standardizer, label_classes, perturbation_classes, ode_steps = _load_perturbation_run(
+        run, steps=steps, device=device
+    )
+    source = Path(run).expanduser().resolve()
+    flow_checkpoint = source / "model.pt" if source.is_dir() else source
     if held_out_cell_type not in label_classes:
         raise ValueError(f"unknown cell_type {held_out_cell_type!r}; choose from {label_classes}")
     if isinstance(n_cells, dict):
@@ -845,25 +1021,21 @@ def predict_perturbations_h5mu(
         raise ValueError(f"unknown perturbation {unknown}; choose from {perturbation_classes}")
     if not names or any(counts[name] < 1 for name in names):
         raise ValueError("every requested perturbation needs at least one cell")
-    ode_steps = (
-        int(flow_metadata.get("sampling", {}).get("default_steps", 50))
-        if steps is None
-        else int(steps)
-    )
 
     reference = mu.read_h5mu(fold_file)
+    fold_metadata = _fold_metadata(reference)
+    if fold_metadata["held_out_cell_type"] != held_out_cell_type:
+        raise ValueError(
+            f"the fold holds out {fold_metadata['held_out_cell_type']!r}, "
+            f"not {held_out_cell_type!r}"
+        )
     model = load_autoencoder(ae_checkpoint, device=device)
     if (reference["rna"].n_vars, reference["atac"].n_vars) != (model.n_genes, model.n_peaks):
         raise ValueError("the training fold features do not match the autoencoder checkpoint")
     encoder_metadata = _encoder_metadata(reference)
-    fold = _FoldLatents(
-        reference,
-        condition_key=condition_key,
-        perturbation_key=perturbation_key,
-        control_perturbation=control_perturbation,
-    )
     rna_blocks: list[np.ndarray] = []
     atac_blocks: list[np.ndarray] = []
+    corrections: dict[str, list[dict[str, Any]]] = {}
     for index, name in enumerate(names):
         rna, atac = sample_paired_latents(
             flow,
@@ -878,21 +1050,30 @@ def predict_perturbations_h5mu(
         )
         latents = {"rna": rna.numpy(), "atac": atac.numpy()}
         if debias and name != control_perturbation:
-            target_mask, heldout_control_mask = fold.masks(held_out_cell_type, name, min_cells)
-            latents = {
-                modality: fold.shift(
-                    values.astype(np.float32, copy=False),
-                    modality=modality,
-                    target_mask=target_mask,
-                    heldout_control_mask=heldout_control_mask,
-                    alpha=alpha,
-                )
-                for modality, values in latents.items()
-            }
-        rna_blocks.append(latents["rna"])
-        atac_blocks.append(latents["atac"])
+            bias, records = _training_residuals(
+                flow,
+                standardizer,
+                reference,
+                perturbation=name,
+                held_out_cell_type=held_out_cell_type,
+                label_classes=label_classes,
+                perturbation_classes=perturbation_classes,
+                condition_key=condition_key,
+                perturbation_key=perturbation_key,
+                min_cells=min_cells,
+                max_cells=residual_max_cells,
+                exclude=exclude_from_bias,
+                steps=ode_steps,
+                batch_size=batch_size,
+                seed=seed,
+                device=device,
+            )
+            latents = {modality: latents[modality] + bias[modality] for modality in latents}
+            corrections[name] = records
+        rna_blocks.append(latents["rna"].astype(np.float32, copy=False))
+        atac_blocks.append(latents["atac"].astype(np.float32, copy=False))
 
-    classes = sorted(set(fold.cell_types.tolist()))
+    classes = sorted(set(reference["rna"].obs[condition_key].astype(str).tolist()))
     library_mean, library_sd = _log_library_stats_by_class(
         reference["rna"], condition_key=condition_key, classes=classes
     )
@@ -927,12 +1108,13 @@ def predict_perturbations_h5mu(
     predicted = _profile_mudata(rna_matrix, atac_matrix, obs, reference, task="perturbation")
     predicted.uns["multiflow_prediction"] = json.dumps(
         {
-            "schema_version": 1,
+            "schema_version": 2,
             "held_out_cell_type": held_out_cell_type,
             "perturbations": names,
             "n_cells": {name: counts[name] for name in names},
-            "debias": "training_only_perturbation_mean_shift" if debias else "none",
-            "alpha": float(alpha),
+            "debias": "training_context_residual_correction" if debias else "none",
+            "excluded_from_bias": sorted(str(value) for value in exclude_from_bias),
+            "training_contexts": corrections,
             "ode_steps": ode_steps,
             "seed": int(seed),
             "training_fold": str(fold_file),

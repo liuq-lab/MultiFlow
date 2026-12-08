@@ -96,19 +96,26 @@ def test_perturbation_workflow_from_raw_profiles(raw, tmp_path) -> None:
         batch_size=8,
         rna_dims=(16, 8),
         atac_dims=(24, 8),
+        held_out_cell_type="T cell",
         device="cpu",
         verbose=False,
     )
-    encoded = mf.encode(
-        raw, tmp_path / "encoded.h5mu", task="perturbation", autoencoder=autoencoder, device="cpu"
-    )
-    metadata = json.loads(mu.read_h5mu(encoded).uns["multiflow_encoder"])
-    assert metadata["rna_std10"] > 0 and metadata["atac_std10"] > 0
-    scaled = mu.read_h5mu(encoded)["rna"].obsm["X_multiflow"]
-    assert np.isclose(scaled.std(axis=0, ddof=1).mean(), 0.1, rtol=1e-3)
+    summary = json.loads((tmp_path / "ae" / "autoencoder_training.json").read_text())
+    assert summary["held_out_cell_type"] == "T cell"
     fold = mf.prepare_perturbation_fold(
-        encoded, tmp_path / "fold.h5mu", held_out_cell_type="T cell"
+        raw,
+        tmp_path / "fold.h5mu",
+        held_out_cell_type="T cell",
+        autoencoder=autoencoder,
+        device="cpu",
     )
+    fold_data = mu.read_h5mu(fold)
+    metadata = json.loads(fold_data.uns["multiflow_encoder"])
+    assert metadata["rna_std10"] > 0 and metadata["atac_std10"] > 0
+    held_out_rows = fold_data["rna"].obs["cell_type"] == "T cell"
+    assert set(fold_data["rna"].obs.loc[held_out_rows, "perturbation"]) == {"control"}
+    scaled = fold_data["rna"].obsm["X_multiflow"]
+    assert np.isclose(scaled.std(axis=0, ddof=1).mean(), 0.1, rtol=1e-3)
     run = mf.train(
         fold,
         tmp_path / "run",
@@ -119,17 +126,38 @@ def test_perturbation_workflow_from_raw_profiles(raw, tmp_path) -> None:
         hidden_dim=16,
         device="cpu",
     )
+    assert "T cell" in json.loads((run / "run.json").read_text())["label_classes"]
     generated = mf.generate(
         run, tmp_path / "generated.h5mu", n=6, cell_type="T cell", perturbation="KO1", device="cpu"
     )
     corrected = mf.debias_perturbation(
         generated,
         tmp_path / "corrected.h5mu",
+        run=run,
         training_fold=fold,
-        held_out_cell_type="T cell",
         perturbation="KO1",
         min_cells=2,
+        device="cpu",
     )
+    shift = np.asarray(mu.read_h5mu(corrected)["rna"].X) - np.asarray(
+        mu.read_h5mu(generated)["rna"].X
+    )
+    assert np.allclose(shift, shift[0])  # one bias vector for every generated cell
+    record = json.loads(mu.read_h5mu(corrected).uns["multiflow_debias"])
+    assert [c["cell_type"] for c in record["training_contexts"]] == ["B cell", "Monocyte"]
+    trimmed = mf.debias_perturbation(
+        generated,
+        tmp_path / "trimmed.h5mu",
+        run=run,
+        training_fold=fold,
+        perturbation="KO1",
+        min_cells=2,
+        exclude_from_bias=["Monocyte"],
+        device="cpu",
+    )
+    record = json.loads(mu.read_h5mu(trimmed).uns["multiflow_debias"])
+    assert record["excluded_from_bias"] == ["Monocyte"]
+    assert [c["cell_type"] for c in record["training_contexts"]] == ["B cell"]
     profiles = mf.decode(
         corrected,
         tmp_path / "profiles.h5mu",
@@ -188,6 +216,16 @@ def test_perturbation_workflow_from_raw_profiles(raw, tmp_path) -> None:
             held_out_cell_type="T cell",
             autoencoder=autoencoder,
             n_cells={"missing": 3},
+            device="cpu",
+        )
+    with pytest.raises(ValueError, match="the fold holds out"):
+        mf.predict_perturbations(
+            run,
+            tmp_path / "bad.h5mu",
+            training_fold=fold,
+            held_out_cell_type="B cell",
+            autoencoder=autoencoder,
+            n_cells=3,
             device="cpu",
         )
 

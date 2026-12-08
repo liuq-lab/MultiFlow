@@ -164,53 +164,55 @@ Review the Zenodo record and the terms of the source data before passing
 `accept_license=True`. `cells` lists the number of cells per cell type and
 perturbation; its row names are the cell types that can be held out.
 
-### 4.2 Autoencoder
+### 4.2 Hold out one cell type
 
-Perturbation prediction does not use the RNA VAE. Both modalities go through
-the paired autoencoder: RNA with a negative-binomial decoder on raw counts,
-ATAC with a Bernoulli decoder.
-
-```python
-autoencoder = mf.train_autoencoder(data, "runs/perturbation/autoencoder", epochs=100)
-encoded = mf.encode(data, "data/GSE274113_encoded.h5mu", task="perturbation",
-                    autoencoder=autoencoder)
-```
-
-As in the paper, one autoencoder is trained on all cells and the hold-out
-applies to the flow. To keep the held-out cells out of the autoencoder as well,
-build the fold from the raw data first and train one autoencoder per fold.
-
-### 4.3 Hold out one cell type, train and predict
+Each held-out cell type is one fold with its own autoencoder and its own flow.
+Perturbation prediction does not use the RNA VAE: both modalities go through the
+paired autoencoder, RNA with a negative-binomial decoder on raw counts and ATAC
+with a Bernoulli decoder.
 
 ```python
 cell_type = cells.index[0]                       # the held-out cell type
-fold = mf.prepare_perturbation_fold(encoded, "runs/perturbation/fold.h5mu",
-                                    held_out_cell_type=cell_type)
+autoencoder = mf.train_autoencoder(data, "runs/perturbation/autoencoder", epochs=100,
+                                   held_out_cell_type=cell_type)
+fold = mf.prepare_perturbation_fold(data, "runs/perturbation/fold.h5mu",
+                                    held_out_cell_type=cell_type, autoencoder=autoencoder)
+```
+
+`train_autoencoder` with `held_out_cell_type` uses every cell except the
+perturbed cells of the held-out cell type. `prepare_perturbation_fold` encodes
+the cells with this autoencoder (and refuses an autoencoder trained for another
+fold) and removes every perturbed cell of the held-out cell type; its control
+cells stay. The context of a cell type is the mean latent state of its training
+cells. The control perturbation has index 0 and a fixed zero embedding.
+
+### 4.3 Train and predict
+
+```python
 run = mf.train(fold, "runs/perturbation/multiflow", model="perturbation",
-               perturbation_key="perturbation", epochs=600)
+               perturbation_key="perturbation", epochs=1600)
 
 observed = cells.loc[cell_type].drop("control")
 predicted = mf.predict_perturbations(run, "runs/perturbation/predicted.h5mu",
                                      training_fold=fold, held_out_cell_type=cell_type,
                                      autoencoder=autoencoder,
-                                     n_cells=observed[observed >= 5].to_dict())
+                                     n_cells=observed[observed >= 5].to_dict(),
+                                     exclude_from_bias=["nan"])
 ```
 
-`prepare_perturbation_fold` removes every perturbed cell of the held-out cell
-type; its control cells stay. The context of a cell type is the mean latent
-state of its training cells. The control perturbation has index 0 and a fixed
-zero embedding.
-
 `predict_perturbations` samples the requested number of cells per perturbation
-with 50 integration steps, applies the training-only mean shift of the paper
-and decodes both modalities into one file. The mean shift works on the latent
-states of each modality: the mean effect of the perturbation in the training
-cells is added to the control mean of the held-out cell type, and the generated
-cells are moved so that their mean equals this target (`alpha=1` uses the full
-effect; `debias=False` switches the shift off). No perturbed cell of the
-held-out cell type is used. RNA is decoded as counts drawn from the negative
-binomial of the autoencoder and ATAC as a binary sample, so predicted cells can
-be normalised and compared with observed cells in the same way.
+with 50 integration steps, corrects them and decodes both modalities into one
+file. The correction is estimated on the training cell types only. For a
+perturbation p and every training cell type with at least `min_cells` cells
+under p, the flow generates as many cells under p as were observed, and the
+difference between the observed and the generated mean latent state is taken.
+The mean of these differences over the training cell types is added to every
+predicted cell of the held-out cell type, in each modality (`debias=False`
+switches the correction off; `residual_max_cells` caps the generated cells per
+training cell type). Cell types in `exclude_from_bias`, here the unannotated
+cells, stay in training but are not used for the correction. RNA is decoded as counts drawn from the negative binomial
+of the autoencoder and ATAC as a binary sample, so predicted cells can be
+normalised and compared with observed cells in the same way.
 
 The three steps are also available one perturbation at a time as
 `mf.generate`, `mf.debias_perturbation` and `mf.decode`.
@@ -242,12 +244,13 @@ components. `pcc_delta_all` and `delta_mse_all` use all genes.
 | Flow hidden width | 512 | 512 |
 | Residual blocks per branch | 2 | 2 |
 | Cross-attention feature width | 64 | 64 |
-| Flow epochs | 1600 | 600 |
+| Flow epochs | 1600 | 1600 |
 | Batch size | 512 | 512 |
 | Adam learning rate | 1e-4 | 1e-4 |
 | Midpoint ODE steps | 100 | 50 |
 | Sampling batch size | 512 | 256 |
-| Latent mean shift after sampling | none | training-only, alpha = 1 |
+| Autoencoders | one | one per held-out cell type |
+| Correction after sampling | none | residual on the training cell types |
 
 These are the defaults of the functions above, except for the number of epochs
 and steps, which are passed explicitly in this tutorial.
@@ -279,8 +282,10 @@ multiflow paper decode --task generation --input runs/openproblem/generated_late
   --rna-vae runs/openproblem/rna_vae/rna_vae.pt
 ```
 
-`multiflow paper prepare-perturbation-fold` and
-`multiflow paper debias-perturbation` cover the perturbation workflow; run any
+For perturbation prediction, `multiflow paper train-autoencoder
+--held-out-cell-type`, `multiflow paper prepare-perturbation-fold`, `multiflow
+train --model perturbation`, `multiflow generate`, `multiflow paper
+debias-perturbation` and `multiflow paper decode` cover one fold; run any
 command with `--help` for its options.
 
 ## 7. Reproducibility

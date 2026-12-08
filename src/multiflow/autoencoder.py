@@ -277,6 +277,17 @@ def load_autoencoder(
     return model.to(device).eval()
 
 
+def autoencoder_metadata(checkpoint: str | Path) -> dict[str, Any]:
+    """The metadata saved with a MultiFlow autoencoder checkpoint (empty for other formats)."""
+    path = Path(checkpoint).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    payload = _read_payload(path, device="cpu")
+    if payload.get("format") != CHECKPOINT_FORMAT:
+        return {}
+    return dict(payload.get("metadata") or {})
+
+
 def save_autoencoder(
     path: str | Path,
     model: MultimodalAutoencoder,

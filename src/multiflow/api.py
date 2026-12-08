@@ -6,10 +6,13 @@ line produce the same artefacts::
 
     import multiflow as mf
 
-    ae = mf.train_autoencoder("train.h5mu", "runs/autoencoder")
-    mf.encode("train.h5mu", "train_encoded.h5mu", task="perturbation", autoencoder=ae)
-    run = mf.train("train_encoded.h5mu", "runs/multiflow")
-    mf.generate(run, "generated.h5mu", n=1000, cell_type="CD14+ Mono")
+    ae = mf.train_autoencoder("cells.h5mu", "runs/fold/autoencoder", held_out_cell_type="B")
+    fold = mf.prepare_perturbation_fold("cells.h5mu", "runs/fold/fold.h5mu",
+                                        held_out_cell_type="B", autoencoder=ae)
+    run = mf.train(fold, "runs/fold/multiflow", model="perturbation",
+                   perturbation_key="perturbation")
+    mf.predict_perturbations(run, "predicted.h5mu", training_fold=fold,
+                             held_out_cell_type="B", autoencoder=ae, n_cells=500)
 """
 
 from __future__ import annotations
@@ -88,6 +91,9 @@ def train_autoencoder(
     batch_size: int = 256,
     rna_dims: tuple[int, ...] = (512, 300, 128),
     atac_dims: tuple[int, ...] = (1024, 512, 128),
+    held_out_cell_type: str | None = None,
+    perturbation_key: str = "perturbation",
+    control_perturbation: str = "control",
     seed: int = 20260717,
     device: str | None = None,
     verbose: bool = True,
@@ -96,6 +102,8 @@ def train_autoencoder(
 
     ``rna_dims`` and ``atac_dims`` list the hidden widths of each encoder and end
     with the latent width; the decoders mirror them. The defaults are the paper's.
+    For perturbation prediction, pass ``held_out_cell_type``: the perturbed cells
+    of that cell type are then left out, and the autoencoder belongs to that fold.
     """
     return _paper.train_autoencoder_h5mu(
         input_path=input,
@@ -105,6 +113,9 @@ def train_autoencoder(
         batch_size=batch_size,
         rna_dims=tuple(rna_dims),
         atac_dims=tuple(atac_dims),
+        held_out_cell_type=held_out_cell_type,
+        perturbation_key=perturbation_key,
+        control_perturbation=control_perturbation,
         seed=seed,
         device=device,
         verbose=verbose,
@@ -194,18 +205,30 @@ def prepare_perturbation_fold(
     output: PathLike,
     *,
     held_out_cell_type: str,
+    autoencoder: PathLike,
     condition_key: str = "cell_type",
     perturbation_key: str = "perturbation",
     control_perturbation: str = "control",
+    batch_size: int = 2048,
+    device: str | None = None,
 ) -> Path:
-    """Remove the perturbed cells of one cell type and build the context matrix."""
+    """Hold out one cell type: encode the raw profiles and build the training fold.
+
+    ``autoencoder`` is the one trained for this fold
+    (``train_autoencoder(..., held_out_cell_type=...)``). The perturbed cells of
+    the held-out cell type are left out; its control cells stay. The context of
+    every cell type is the mean latent state of its training cells.
+    """
     return _paper.prepare_perturbation_fold(
         input_path=input,
         output_path=output,
         held_out_cell_type=held_out_cell_type,
+        autoencoder_checkpoint=autoencoder,
         condition_key=condition_key,
         perturbation_key=perturbation_key,
         control_perturbation=control_perturbation,
+        batch_size=batch_size,
+        device=_device(device),
     )
 
 
@@ -213,27 +236,45 @@ def debias_perturbation(
     input: PathLike,
     output: PathLike,
     *,
+    run: PathLike,
     training_fold: PathLike,
-    held_out_cell_type: str,
     perturbation: str,
     condition_key: str = "cell_type",
     perturbation_key: str = "perturbation",
     control_perturbation: str = "control",
-    alpha: float = 1.0,
     min_cells: int = 5,
+    max_cells: int | None = None,
+    exclude_from_bias: Sequence[str] = (),
+    steps: int | None = None,
+    batch_size: int = 256,
+    seed: int = 0,
+    device: str | None = None,
 ) -> Path:
-    """Apply the training-only latent mean shift to generated perturbed cells."""
+    """Correct generated cells by the bias of the run on the training cell types.
+
+    For every training cell type with at least ``min_cells`` cells under the
+    perturbation, the run generates as many cells (at most ``max_cells``) and
+    the difference between the observed and the generated mean latent state is
+    taken. The mean of these differences is added to every generated cell.
+    Cell types in ``exclude_from_bias`` (for example unannotated cells, as in
+    the paper) stay in training but are not used for the bias.
+    """
     return _paper.debias_perturbation_h5mu(
         generated_path=input,
+        run=run,
         training_fold_path=training_fold,
         output_path=output,
-        held_out_cell_type=held_out_cell_type,
         perturbation=perturbation,
         condition_key=condition_key,
         perturbation_key=perturbation_key,
         control_perturbation=control_perturbation,
-        alpha=alpha,
         min_cells=min_cells,
+        max_cells=max_cells,
+        exclude_from_bias=tuple(exclude_from_bias),
+        steps=steps,
+        batch_size=batch_size,
+        seed=seed,
+        device=_device(device),
     )
 
 
@@ -250,8 +291,9 @@ def predict_perturbations(
     perturbation_key: str = "perturbation",
     control_perturbation: str = "control",
     debias: bool = True,
-    alpha: float = 1.0,
     min_cells: int = 5,
+    residual_max_cells: int | None = None,
+    exclude_from_bias: Sequence[str] = (),
     steps: int | None = None,
     batch_size: int = 256,
     seed: int = 0,
@@ -259,11 +301,13 @@ def predict_perturbations(
 ) -> Path:
     """Predict the profiles of a held-out cell type under several perturbations.
 
-    Samples latent states from a trained perturbation run, applies the
-    training-only mean shift (``debias=True``, the paper's protocol) and
-    decodes RNA and ATAC, all in one pass. ``n_cells`` is one number for every
-    perturbation or a mapping ``{perturbation: number of cells}``; with a
-    mapping and no ``perturbations`` argument, its keys are predicted. The
+    Samples latent states from a trained perturbation run, adds the
+    perturbation-specific bias estimated on the training cell types
+    (``debias=True``, the paper's protocol; see :func:`debias_perturbation`)
+    and decodes RNA and ATAC, all in one pass. ``n_cells`` is one number for
+    every perturbation or a mapping ``{perturbation: number of cells}``; with a
+    mapping and no ``perturbations`` argument, its keys are predicted. Cell
+    types in ``exclude_from_bias`` are not used to estimate the bias. The
     result is one H5MU whose ``obs`` has ``cell_type`` and ``perturbation``.
     """
     return _paper.predict_perturbations_h5mu(
@@ -278,8 +322,9 @@ def predict_perturbations(
         perturbation_key=perturbation_key,
         control_perturbation=control_perturbation,
         debias=debias,
-        alpha=alpha,
         min_cells=min_cells,
+        residual_max_cells=residual_max_cells,
+        exclude_from_bias=tuple(exclude_from_bias),
         steps=steps,
         batch_size=batch_size,
         seed=seed,

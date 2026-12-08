@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project intends to follow [Semantic Versioning](https://semver.org/)
 after its first public release.
 
+## [0.3.0]
+
+In the perturbation workflow the autoencoder is trained per fold and the
+correction after sampling is the residual correction of the Methods. Folds and
+predictions written by 0.2.0 must be rebuilt.
+
+### Changed
+
+- One autoencoder per fold: `train_autoencoder(..., held_out_cell_type=...)`
+  leaves the perturbed cells of the held-out cell type out (also
+  `multiflow paper train-autoencoder --held-out-cell-type`). Its control cells
+  and all cells of the other cell types are used. The autoencoder records the
+  cell type it was trained for, and `prepare_perturbation_fold` accepts only
+  the autoencoder of its own fold.
+- `prepare_perturbation_fold` takes the raw profiles and the autoencoder of the
+  fold and encodes the cells itself. As before, the perturbed cells of the
+  held-out cell type are removed, its control cells stay, and the context of a
+  cell type is the mean latent state of its training cells. The latent scale
+  constants come from the fold's cells.
+- The correction after sampling is the training-context residual correction of
+  the Methods. For every training cell type with at least `min_cells` cells
+  under the perturbation, the flow generates as many cells as were observed and
+  the difference between the observed and the generated mean latent state is
+  taken; the unweighted mean over the training cell types is added to every
+  predicted cell of the held-out cell type. It replaces the mean shift
+  (held-out control mean plus the training effect). `debias_perturbation`
+  needs the run (`run=`, `--run`); `alpha` is gone; `residual_max_cells`
+  (`--max-cells`) caps the generated cells per training cell type.
+- `exclude_from_bias` (`--exclude-from-bias`) names cell types that stay in
+  training but are not used for the correction. The tutorial passes the
+  unannotated cells (cell type `nan`), as the reference runner does.
+- The perturbation tutorial trains one autoencoder per held-out cell type and
+  the flow for 1,600 epochs, as in the Methods.
+
 ## [0.2.0]
 
 First release on PyPI. The package is now self-contained: `pip install

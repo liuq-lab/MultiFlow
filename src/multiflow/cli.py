@@ -187,6 +187,13 @@ def _parser() -> argparse.ArgumentParser:
     train_ae.add_argument("--input", required=True, help="raw paired .h5mu file")
     train_ae.add_argument("--output-dir", required=True)
     train_ae.add_argument("--condition-key", default="cell_type")
+    train_ae.add_argument(
+        "--held-out-cell-type",
+        default=None,
+        help="leave the perturbed cells of this cell type out (one autoencoder per fold)",
+    )
+    train_ae.add_argument("--perturbation-key", default="perturbation")
+    train_ae.add_argument("--control-perturbation", default="control")
     train_ae.add_argument("--epochs", type=int, default=300)
     train_ae.add_argument("--batch-size", type=int, default=256)
     train_ae.add_argument("--seed", type=int, default=20260717)
@@ -224,29 +231,50 @@ def _parser() -> argparse.ArgumentParser:
 
     fold = paper_commands.add_parser(
         "prepare-perturbation-fold",
-        help="remove held-out non-control cells and build the notebook context matrix",
+        help="hold out one cell type: encode raw profiles and build the training fold",
     )
-    fold.add_argument("--input", required=True)
+    fold.add_argument("--input", required=True, help="raw paired .h5mu file")
     fold.add_argument("--output", required=True)
     fold.add_argument("--held-out-cell-type", required=True)
+    fold.add_argument(
+        "--autoencoder", required=True, help="autoencoder trained for this held-out cell type"
+    )
     fold.add_argument("--condition-key", default="cell_type")
     fold.add_argument("--perturbation-key", default="perturbation")
     fold.add_argument("--control-perturbation", default="control")
+    fold.add_argument("--batch-size", type=int, default=2048)
+    fold.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 
     debias = paper_commands.add_parser(
         "debias-perturbation",
-        help="apply the paper training-only perturbation mean-shift correction",
+        help="add the perturbation bias estimated on the training cell types",
     )
     debias.add_argument("--input", required=True, help="generated latent H5MU")
+    debias.add_argument("--run", required=True, help="the perturbation run that generated it")
     debias.add_argument("--training-fold", required=True)
     debias.add_argument("--output", required=True)
-    debias.add_argument("--held-out-cell-type", required=True)
     debias.add_argument("--perturbation", required=True)
     debias.add_argument("--condition-key", default="cell_type")
     debias.add_argument("--perturbation-key", default="perturbation")
     debias.add_argument("--control-perturbation", default="control")
-    debias.add_argument("--alpha", type=float, default=1.0)
     debias.add_argument("--min-cells", type=int, default=5)
+    debias.add_argument(
+        "--max-cells",
+        type=int,
+        default=None,
+        help="cap on generated cells per training cell type (default: as many as observed)",
+    )
+    debias.add_argument(
+        "--exclude-from-bias",
+        action="append",
+        default=None,
+        metavar="CELL_TYPE",
+        help="cell type not used for the bias, e.g. unannotated cells (repeat for several)",
+    )
+    debias.add_argument("--steps", type=int, default=None)
+    debias.add_argument("--batch-size", type=int, default=256)
+    debias.add_argument("--seed", type=int, default=0)
+    debias.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 
     decode = paper_commands.add_parser(
         "decode",
@@ -430,6 +458,9 @@ def _paper(args: argparse.Namespace) -> None:
             condition_key=args.condition_key,
             epochs=args.epochs,
             batch_size=args.batch_size,
+            held_out_cell_type=args.held_out_cell_type,
+            perturbation_key=args.perturbation_key,
+            control_perturbation=args.control_perturbation,
             seed=args.seed,
             device=args.device,
         )
@@ -463,23 +494,31 @@ def _paper(args: argparse.Namespace) -> None:
             input_path=args.input,
             output_path=args.output,
             held_out_cell_type=args.held_out_cell_type,
+            autoencoder_checkpoint=args.autoencoder,
             condition_key=args.condition_key,
             perturbation_key=args.perturbation_key,
             control_perturbation=args.control_perturbation,
+            device=args.device,
+            batch_size=args.batch_size,
         )
         print(f"saved perturbation training fold: {output}")
     elif args.paper_command == "debias-perturbation":
         output = debias_perturbation_h5mu(
             generated_path=args.input,
+            run=args.run,
             training_fold_path=args.training_fold,
             output_path=args.output,
-            held_out_cell_type=args.held_out_cell_type,
             perturbation=args.perturbation,
             condition_key=args.condition_key,
             perturbation_key=args.perturbation_key,
             control_perturbation=args.control_perturbation,
-            alpha=args.alpha,
             min_cells=args.min_cells,
+            max_cells=args.max_cells,
+            exclude_from_bias=args.exclude_from_bias or [],
+            steps=args.steps,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            device=args.device,
         )
         print(f"saved debiased perturbation latents: {output}")
     elif args.paper_command == "decode":

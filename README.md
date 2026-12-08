@@ -36,8 +36,8 @@ pip install "git+https://github.com/liuq-lab/MultiFlow.git"
 ## Quick start
 
 This runs in about half a minute on a laptop CPU. It simulates a small
-perturbation dataset, holds out the perturbed cells of one cell type, predicts
-them and scores the prediction.
+perturbation dataset, holds out one cell type, predicts its perturbed cells and
+scores the prediction.
 
 ```python
 import multiflow as mf
@@ -45,10 +45,10 @@ import multiflow as mf
 data = mf.simulate_h5mu("demo/cells.h5mu")                      # 2,400 simulated cells
 small = dict(rna_dims=(128, 64, 16), atac_dims=(128, 64, 16))   # the paper uses the defaults
 
-autoencoder = mf.train_autoencoder(data, "demo/autoencoder", epochs=40, **small)
-encoded = mf.encode(data, "demo/encoded.h5mu", task="perturbation", autoencoder=autoencoder)
-
-fold = mf.prepare_perturbation_fold(encoded, "demo/fold.h5mu", held_out_cell_type="type A")
+autoencoder = mf.train_autoencoder(data, "demo/autoencoder", epochs=40,
+                                   held_out_cell_type="type A", **small)
+fold = mf.prepare_perturbation_fold(data, "demo/fold.h5mu", held_out_cell_type="type A",
+                                    autoencoder=autoencoder)
 run = mf.train(fold, "demo/multiflow", model="perturbation", perturbation_key="perturbation",
                epochs=15, hidden_dim=64, batch_size=64)
 predicted = mf.predict_perturbations(run, "demo/predicted.h5mu", training_fold=fold,
@@ -70,8 +70,8 @@ with every model trained from scratch:
 | [`tutorials/generation_openproblems.ipynb`](tutorials/generation_openproblems.ipynb) | Cell-state generation for 22 cell types, scored against held-out cells (Fig. 2) | OpenProblems multiome, 8.4 GB |
 | [`tutorials/perturbation_gse274113.ipynb`](tutorials/perturbation_gse274113.ipynb) | Knockout responses of held-out cell types, leave-one-cell-type-out (Fig. 3a) | GSE274113 Perturb-multiome, 31 GB |
 
-Both need a GPU for the full run and have a quick mode that finishes in about
-a minute on a CPU. See [`tutorials/README.md`](tutorials/README.md).
+Both need a GPU for the full run and have a quick mode that finishes in a few
+minutes on a CPU. See [`tutorials/README.md`](tutorials/README.md).
 
 ## The steps
 
@@ -87,7 +87,8 @@ raw profiles ──► encoders ──► latent states ──► MultiFlow ─�
 | Train the paired autoencoder | `mf.train_autoencoder` | `multiflow paper train-autoencoder` |
 | Train the RNA VAE (generation) | `mf.train_rna_vae` | `multiflow paper train-rna-vae` |
 | Encode raw profiles | `mf.encode` | `multiflow paper encode` |
-| Hold out one cell type | `mf.prepare_perturbation_fold` | `multiflow paper prepare-perturbation-fold` |
+| Hold out one cell type (perturbation) | `mf.prepare_perturbation_fold` | `multiflow paper prepare-perturbation-fold` |
+| Correct by the bias on training cell types | `mf.debias_perturbation` | `multiflow paper debias-perturbation` |
 | Train MultiFlow | `mf.train` | `multiflow train` |
 | Generate latent states | `mf.generate` | `multiflow generate` |
 | Decode to RNA and ATAC | `mf.decode` | `multiflow paper decode` |

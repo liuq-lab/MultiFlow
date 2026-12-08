@@ -12,8 +12,8 @@ data. Every model is trained from scratch with the Python API; nothing besides
 ## Quick check
 
 Each notebook has a switch `QUICK` in its first code cell. With `QUICK = True`
-the same steps run on a small simulated dataset with small networks, in about a
-minute on a CPU. Use it to check an installation; its numbers say nothing about
+the same steps run on a small simulated dataset with small networks, in a few
+minutes on a CPU. Use it to check an installation; its numbers say nothing about
 the real data.
 
 ```bash
@@ -69,7 +69,9 @@ After a time-out or a failure, run the first command again: the new job
 continues where the old one stopped. A notebook that has finished, or whose job
 is still queued or running, is not submitted again. To shorten the perturbation notebook, set
 `CELL_TYPES` in its first cell to a few cell types; each held-out cell type
-trains one flow.
+trains one autoencoder and one flow. The full perturbation run takes longer than
+the default time limit of one day; run the command again and the next job
+continues with the remaining cell types.
 
 ## Full run by hand
 
