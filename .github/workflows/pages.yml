@@ -3,6 +3,8 @@ name: Deploy website
 # Publishes the static site in site/ to GitHub Pages (https://liuq-lab.github.io/MultiFlow/).
 # Runs when anything under site/ (or this file) changes on main, or by hand from the Actions tab.
 # One-time setup: Settings -> Pages -> Build and deployment -> Source: GitHub Actions.
+# Upload and deployment are two jobs. When deploy-pages runs right after the upload in the same job, GitHub can
+# report that the artifact does not exist yet (actions/deploy-pages issues 451 and 458).
 
 on:
   push:
@@ -22,16 +24,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  upload:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
+
+  deploy:
+    needs: upload
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Wait until the artifact is listed
+        run: sleep 20
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
